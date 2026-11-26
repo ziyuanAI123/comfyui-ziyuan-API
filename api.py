@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -83,6 +84,17 @@ def validate_size(value):
     return f"{width}x{height}"
 
 
+def reference_file(index, source):
+    header, _, encoded = source.partition(",")
+    if header == "data:image/jpeg;base64":
+        extension, mime = "jpg", "image/jpeg"
+    elif header == "data:image/png;base64":
+        extension, mime = "png", "image/png"
+    else:
+        raise ValueError("参考图必须由 IMAGE 输入提供。")
+    return f"reference-{index}.{extension}", base64.b64decode(encoded, validate=True), mime
+
+
 class ZiyuanClient:
     def __init__(self, base_url, api_key, timeout, check_cancel=lambda: None, bypass_proxy=True, poll_interval=3):
         self.base_url = base_url.strip().rstrip("/")
@@ -94,6 +106,8 @@ class ZiyuanClient:
         self.api_key = (api_key.strip() or os.environ.get("ZIYUAN_API_KEY", "")).strip()
         if not self.api_key:
             raise ValueError("请填写 API Key，或设置 ZIYUAN_API_KEY 环境变量。")
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("最大等待秒数必须是正数；密钥文本请连接到「API密钥」，不要连接到「最大等待秒数」。")
         self.deadline = time.monotonic() + timeout
         self.check_cancel = check_cancel
         self.poll_interval = poll_interval
@@ -165,22 +179,16 @@ class ZiyuanClient:
             field = "image" if len(references) == 1 else "image[]"
             files = []
             for index, source in enumerate(references, 1):
-                if not source.startswith("data:image/png;base64,"):
-                    raise ValueError("参考图必须由 IMAGE 输入提供。")
-                raw = base64.b64decode(source.split(",", 1)[1], validate=True)
-                files.append((field, (f"reference-{index}.png", raw, "image/png")))
+                files.append((field, reference_file(index, source)))
             payload = {key: value for key, value in payload.items() if key != "image"}
         if kind == "video" and payload.get("model") in QIAOMO_MODELS:
             files = []
             for index, source in enumerate(payload.get("images", []), 1):
-                # ComfyUI reference tensors are encoded as PNG data URIs.
-                if not source.startswith("data:image/png;base64,"):
-                    raise ValueError("Seedance 参考图必须由 IMAGE 输入提供。")
-                raw = base64.b64decode(source.split(",", 1)[1], validate=True)
-                if not raw or len(raw) > 10 * 1024 * 1024:
+                reference = reference_file(index, source)
+                if not 0 < len(reference[1]) <= 10 * 1024 * 1024:
                     raise ValueError("Seedance 每张参考图须大于 0 且不超过 10 MiB。")
                 field = ("first_frame", "last_frame")[index - 1] if payload.get("_frame_mode") else "input_reference"
-                files.append((field, (f"reference-{index}.png", raw, "image/png")))
+                files.append((field, reference))
             for index, raw in enumerate(payload.get("_video_files", []), 1):
                 if not raw or len(raw) > 50 * 1024 * 1024:
                     raise ValueError("每段参考视频须大于0且不超过50 MiB。")

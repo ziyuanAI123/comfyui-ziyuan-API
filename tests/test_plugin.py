@@ -140,10 +140,14 @@ class PluginTests(unittest.TestCase):
                 body = self.server.calls[-1][2]
                 self.assertEqual(body["prompt"], "让（第3张参考图片） 进入（第1至2张参考图片） 的场景")
                 if model == "gpt-image-2-super":
+                    self.assertEqual([(name, mime) for _, name, mime, _ in body["files"]],
+                                     [(f"reference-{i}.jpg", "image/jpeg") for i in range(1, 4)])
                     images = [raw for _, _, _, raw in body["files"]]
                 else:
+                    self.assertTrue(all(url.startswith("data:image/jpeg;base64,") for url in body["image"]))
                     images = [base64.b64decode(url.split(",", 1)[1]) for url in body["image"]]
                 self.assertEqual(len(images), 3)
+                self.assertEqual([Image.open(io.BytesIO(raw)).format for raw in images], ["JPEG"] * 3)
                 self.assertEqual(Image.open(io.BytesIO(images[2])).getpixel((0, 0)), (255, 255, 255))
 
     def test_video_mentions_reach_multipart_and_legacy_url_payload(self):
@@ -158,6 +162,7 @@ class PluginTests(unittest.TestCase):
         body = self.server.calls[-1][2]
         self.assertEqual(body["prompt"], "（第3张参考图片） 跟随（第3段参考音频）")
         self.assertEqual([field for field, _, _, _ in body["files"]], ["input_reference"] * 3 + ["input_audio"] * 3)
+        self.assertEqual([Image.open(io.BytesIO(raw)).format for _, _, _, raw in body["files"][:3]], ["JPEG"] * 3)
         legacy = nodes.ZiyuanSeedanceMiniNode().build_payload("@图2 与@音频1", model, "", 4, [],
             _resolution="720p", _aspect_ratio="16:9", Mini图片链接="asset://one\nasset://two", Mini音频链接="asset://song")
         self.assertEqual(legacy["prompt"], "（第2张参考图片） 与（第1段参考音频）")
@@ -200,7 +205,7 @@ class PluginTests(unittest.TestCase):
             for reference in (False, True):
                 with self.subTest(asynchronous=asynchronous, reference=reference):
                     self.respond({"data": [{"b64_json": self.b64}]})
-                    options = self.image_options() | {"模型": model}
+                    options = self.image_options() | {"模型": model, "种子": 670578409}
                     if reference:
                         options["参考图1"] = torch.zeros((1, 6, 8, 3))
                     with patch.object(nodes, "check_cancel"):
@@ -213,12 +218,13 @@ class PluginTests(unittest.TestCase):
                     self.assertEqual(path, "/v1/images/edits" if reference else "/v1/images/generations")
                     self.assertEqual(body["model"], model)
                     self.assertEqual(body["n"], "1" if reference else 1)
+                    self.assertEqual(body["seed"], "670578409" if reference else 670578409)
                     self.assertNotIn("image", body)
                     self.assertEqual("files" in body, reference)
                     if reference:
                         field, filename, mime, raw = body["files"][0]
                         self.assertEqual(len(body["files"]), 1)
-                        self.assertEqual((field, filename, mime), ("image", "reference-1.png", "image/png"))
+                        self.assertEqual((field, filename, mime), ("image", "reference-1.jpg", "image/jpeg"))
                         with Image.open(io.BytesIO(raw)) as uploaded:
                             self.assertEqual(uploaded.size, (8, 6))
                             self.assertEqual(uploaded.getpixel((0, 0)), (0, 0, 0))
@@ -321,6 +327,7 @@ class PluginTests(unittest.TestCase):
                     bodies = [call[2] for call in self.server.calls]
                     self.assertTrue(all(body == bodies[0] for body in bodies))
                     self.assertEqual(bodies[0]["n"], 1)
+                    self.assertEqual(bodies[0]["seed"], 0)
                     self.assertEqual(bodies[0]["quality"], "high")
                     self.assertEqual(bodies[0]["output_format"], "webp")
                     if count == 2:
@@ -479,7 +486,7 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(path, "/v1/images/edits")
         self.assertEqual(len(body["image"]), 3)
         self.assertEqual(authorization, "Bearer test-key")
-        self.assertNotIn("seed", body)
+        self.assertEqual(body["seed"], 0)
         for image in body["image"]:
             Image.open(io.BytesIO(base64.b64decode(image.split(",", 1)[1]))).verify()
 
@@ -566,6 +573,42 @@ class PluginTests(unittest.TestCase):
         return dict(提示词="test", 模型=api.IMAGE_MODELS[0], 比例="16:9", 分辨率="2K", 质量="自动", 输出格式="自动",
                     生成数量=1, 种子=0, 最大等待秒数=30, API密钥="test-key", API地址=self.base, 绕过代理=True)
 
+    def test_missing_key_is_rejected_before_upstream_execution(self):
+        with patch.dict(os.environ, {"ZIYUAN_API_KEY": ""}):
+            for node in nodes.NODE_CLASS_MAPPINGS.values():
+                with self.subTest(node=node.__name__):
+                    error = node.VALIDATE_INPUTS(API密钥="  ")
+                    self.assertIsInstance(error, str)
+                    self.assertIn("API密钥", error)
+                    self.assertIn("最大等待秒数", error)
+        self.assertEqual(self.server.calls, [])
+
+    def test_key_preflight_supports_environment_and_connected_inputs(self):
+        for node in nodes.NODE_CLASS_MAPPINGS.values():
+            self.assertIs(node.VALIDATE_INPUTS(API密钥="test-key"), True)
+            self.assertIs(node.VALIDATE_INPUTS(), True)
+            with patch.dict(os.environ, {"ZIYUAN_API_KEY": "environment-key"}):
+                self.assertIs(node.VALIDATE_INPUTS(API密钥=""), True)
+
+    def test_key_connected_to_wait_fails_without_leaking_or_submitting(self):
+        for node in (nodes.ZiyuanImageSubmitNode, nodes.ZiyuanUnifiedVideoSubmitNode):
+            for wait in ("sk-private-test", 0, float("nan"), float("inf"), True):
+                with self.subTest(node=node.__name__, wait_type=type(wait).__name__):
+                    error = node.VALIDATE_INPUTS(API密钥="test-key", 最大等待秒数=wait)
+                    self.assertIn("最大等待秒数", error)
+                    self.assertNotIn("sk-private-test", error)
+                    with self.assertRaisesRegex(ValueError, "最大等待秒数") as caught:
+                        node().submit(API密钥="", 最大等待秒数=wait)
+                    self.assertNotIn("sk-private-test", str(caught.exception))
+        self.assertEqual(self.server.calls, [])
+
+    def test_client_rejects_miswired_timeout_before_creating_session(self):
+        with patch.object(api.requests, "Session") as session:
+            with self.assertRaisesRegex(ValueError, "最大等待秒数") as caught:
+                api.ZiyuanClient(self.base, "test-key", "sk-private-test")
+            self.assertNotIn("sk-private-test", str(caught.exception))
+            session.assert_not_called()
+
 
     def test_only_unified_video_and_image_nodes_are_registered(self):
         expected = {"ZiyuanImageNode", "ZiyuanImageSubmitNode", "ZiyuanImageFetchNode",
@@ -602,7 +645,7 @@ class PluginTests(unittest.TestCase):
         self.assertAlmostEqual(width / height, 16 / 9, delta=0.02)
         self.assertEqual(body["quality"], "high")
         self.assertEqual(body["output_format"], "webp")
-        self.assertNotIn("seed", body)
+        self.assertEqual(body["seed"], 0)
 
 
     def test_auto_ratio_follows_first_reference_and_resolution_limits(self):
@@ -973,6 +1016,7 @@ class PluginTests(unittest.TestCase):
         request = self.server.calls[0]
         self.assertEqual(request[1], "/v1/videos")
         self.assertEqual(request[2]["seconds"], 5)
+        self.assertEqual(request[2]["seed"], 0)
         self.assertEqual(len(request[2]["images"]), 2)
 
         self.respond({"id": "native-video-async", "status": "completed"})
@@ -1011,7 +1055,7 @@ class PluginTests(unittest.TestCase):
                     ["/v1/videos", "/v1/videos/unified-test", "/v1/videos/unified-test/content"])
                 body = self.server.calls[-3][2]
                 self.assertEqual(body["model"], model)
-                self.assertEqual(json.loads(body["metadata"]), {"resolution": "720p", "ratio": "16:9", "generate_audio": False})
+                self.assertEqual(json.loads(body["metadata"]), {"resolution": "720p", "ratio": "16:9", "generate_audio": False, "seed": 0})
                 self.assertEqual([f[0] for f in body["files"]], ["input_reference", "input_reference", "input_video", "input_audio"])
                 with av.open(io.BytesIO(body["files"][-2][3])) as uploaded:
                     self.assertEqual(len(list(uploaded.decode(video=0))), 3)
@@ -1099,9 +1143,16 @@ class PluginTests(unittest.TestCase):
         audio = self.audio_input()
         self.respond({"id": "audio-test", "status": "queued"})
         with patch.object(nodes.jobs, "submit", return_value="test-job") as submit, patch.object(nodes, "check_cancel"):
-            nodes.ZiyuanUnifiedVideoSubmitNode().submit(**(self.video_options("doubao-seedance-2.5") | {"参考音频1": audio}))
+            nodes.ZiyuanUnifiedVideoSubmitNode().submit(**(self.video_options("doubao-seedance-2.5") | {
+                "参考音频1": audio, "参考图1": torch.zeros((3, 6, 8, 3)), "种子": 670578409}))
+        body = self.server.calls[-1][2]
+        self.assertEqual(json.loads(body["metadata"])["seed"], 670578409)
+        for i, (field, name, mime, raw) in enumerate(body["files"][:3], 1):
+            self.assertEqual((field, name, mime), ("input_reference", f"reference-{i}.jpg", "image/jpeg"))
+            with Image.open(io.BytesIO(raw)) as image:
+                self.assertEqual((image.format, image.size), ("JPEG", (8, 6)))
         audio["waveform"].fill_(1)
-        uploaded = self.server.calls[-1][2]["files"][0]
+        uploaded = body["files"][-1]
         import wave
         with wave.open(io.BytesIO(uploaded[3]), "rb") as wav:
             self.assertEqual(set(wav.readframes(wav.getnframes())), {0})

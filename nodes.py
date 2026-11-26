@@ -23,12 +23,25 @@ RATIOS = ["自动", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16
 def common_inputs(timeout):
     return {
         "种子": ("INT", {"default": 0, "min": 0, "max": 2147483647, "control_after_generate": True,
-                         "tooltip": "用于控制重复执行，不发送到服务器，不保证复现。"}),
+                         "tooltip": "随请求发送给接口。固定种子可用于对照，复现效果取决于模型。"}),
         "最大等待秒数": ("INT", {"default": timeout, "min": 30, "max": 7200}),
         "API密钥": ("STRING", {"default": "", "tooltip": "可留空使用 ZIYUAN_API_KEY 环境变量；填入的密钥会随工作流保存。"}),
         "API地址": ("STRING", {"default": "https://ziyuanai.cn"}),
         "绕过代理": ("BOOLEAN", {"default": True}),
     }
+
+
+def validate_api_inputs(API密钥=None, 最大等待秒数=None):
+    if 最大等待秒数 is not None and (type(最大等待秒数) not in (int, float)
+            or not math.isfinite(最大等待秒数) or 最大等待秒数 <= 0):
+        return "最大等待秒数必须是正数；密钥文本请连接到「API密钥」，不要连接到「最大等待秒数」。"
+    # Linked values are unavailable during ComfyUI's queue validation.
+    if API密钥 is not None:
+        try:
+            jobs.resolve_api_key(API密钥)
+        except ValueError:
+            return "API密钥为空：请填写密钥或将密钥文本连接到「API密钥」，不要连接到「最大等待秒数」；也可设置 ZIYUAN_API_KEY。"
+    return True
 
 
 def reference_inputs(limit=14):
@@ -80,8 +93,8 @@ def collect_references(inputs, limit=14):
             if array.shape[-1] == 1:
                 array = array[:, :, 0]
             buffer = io.BytesIO()
-            Image.fromarray(array).convert("RGB").save(buffer, format="PNG")
-            references.append("data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii"))
+            Image.fromarray(array).convert("RGB").save(buffer, format="JPEG", quality=95, subsampling=0)
+            references.append("data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii"))
     return references
 
 
@@ -91,6 +104,7 @@ def check_cancel():
 
 
 class ZiyuanImageNode:
+    VALIDATE_INPUTS = staticmethod(validate_api_inputs)
     CATEGORY = "ziyuanAI"
     FUNCTION = "run"
     RETURN_TYPES = ("IMAGE", "STRING")
@@ -151,6 +165,7 @@ class ZiyuanImageNode:
         if not prompt.strip() and not refs:
             raise ValueError("请输入提示词或连接参考图。")
         payload = {"model": model, "prompt": prompt, "size": size if banana else validate_size(size), "n": n, "response_format": "url"}
+        payload["seed"] = int(重新生成编号)
         if kwargs.get("_quality"):
             payload["quality"] = kwargs["_quality"]
         if kwargs.get("_output_format"):
@@ -224,6 +239,7 @@ class ZiyuanImageNode:
 
 
 class ZiyuanVideoNode:
+    VALIDATE_INPUTS = staticmethod(validate_api_inputs)
     MODEL = VIDEO_MODEL
     REFERENCE_LIMIT = 14
     AUDIO_LIMIT = 0
@@ -265,6 +281,10 @@ class ZiyuanVideoNode:
         if not prompt.strip():
             raise ValueError("请输入视频提示词。")
         payload = self.build_payload(prompt, model, size, seconds, refs, **kwargs)
+        if model in QIAOMO_MODELS:
+            payload["metadata"]["seed"] = int(重新生成编号)
+        else:
+            payload["seed"] = int(重新生成编号)
         output_dir = Path(folder_paths.get_output_directory()) / "ziyuan"
         output_dir.mkdir(parents=True, exist_ok=True)
         output_path = output_dir / f"ziyuan_{uuid.uuid4().hex}.mp4"
@@ -568,6 +588,9 @@ class ZiyuanUnifiedVideoNode(ZiyuanVideoNode):
 
 
 def submit_job(node, inputs):
+    validation = validate_api_inputs(inputs.get("API密钥", ""), inputs.get("最大等待秒数"))
+    if validation is not True:
+        raise ValueError(validation)
     api_key = jobs.resolve_api_key(inputs.get("API密钥", ""))
     inputs["API密钥"] = api_key
     return node.run(**inputs, _async=True)
@@ -592,6 +615,7 @@ class ZiyuanUnifiedVideoSubmitNode(ZiyuanUnifiedVideoNode):
 
 
 class ZiyuanImageFetchNode:
+    VALIDATE_INPUTS = staticmethod(validate_api_inputs)
     CATEGORY = "ziyuanAI"
     FUNCTION = "fetch"
     RETURN_TYPES = ZiyuanImageNode.RETURN_TYPES
