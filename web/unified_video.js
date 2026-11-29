@@ -172,20 +172,58 @@ function compactReferences(node, prefix, type, limit) {
     }
 }
 
+function compactReferenceLayout(node, prefix) {
+    const pattern = new RegExp(`^${prefix}\\d+$`);
+    const slots = node.inputs.filter((input) => pattern.test(input.name));
+    const connected = slots.filter((input) => input.link != null);
+    const spare = slots.find((input) => input.link == null);
+    if (!spare || !connected.length) return;
+
+    const current = [...slots];
+    const desired = [...connected, spare];
+    let empty = current.indexOf(spare);
+    while (current[empty] !== desired[empty]) {
+        const target = desired[empty];
+        const source = current.indexOf(target);
+        if (target.link != null) {
+            const link = node.graph?.getLink ? node.graph.getLink(target.link) : node.graph?.links?.[target.link];
+            if (link) link.target_slot = node.inputs.indexOf(slots[empty]);
+        } else {
+            const input = current[empty];
+            const link = node.graph?.getLink ? node.graph.getLink(input.link) : node.graph?.links?.[input.link];
+            if (link) link.target_slot = node.inputs.indexOf(slots[source]);
+        }
+        [current[empty], current[source]] = [current[source], current[empty]];
+        empty = source;
+    }
+    const next = [...node.inputs];
+    slots.forEach((input, index) => { next[node.inputs.indexOf(input)] = current[index]; });
+    node.inputs.splice(0, node.inputs.length, ...next);
+}
+
 function updateReferences(node, images, audio, videos = 0) {
     const previous = node.ziyuanReferenceLinks ?? Object.fromEntries(referenceItems(node).map((item) => [item.token, item.link]));
     compactReferences(node, "参考图", "IMAGE", images);
     compactReferences(node, "参考音频", "AUDIO", audio);
     compactReferences(node, "参考视频", "VIDEO", videos);
-    // Keep each family's connected slots in order, followed by its single spare.
-    const rank = (input) => /^参考图\d+$/.test(input.name) ? 0 : /^参考音频\d+$/.test(input.name) ? 1 : /^参考视频\d+$/.test(input.name) ? 2 : 3;
-    node.inputs.sort((a, b) => rank(a) - rank(b) || (rank(a) < 3 ? Number(a.link == null) - Number(b.link == null) : 0));
-    // Slot movement must also update the graph links used by serialization/execution.
-    node.inputs.forEach((input, index) => {
-        if (input.link == null) return;
-        const link = node.graph?.getLink ? node.graph.getLink(input.link) : node.graph?.links?.[input.link];
-        if (link) link.target_slot = index;
-    });
+    // Keep the legacy reference-only layout for nodes that contain no other
+    // inputs. Once a prompt, key, or another regular socket is connected,
+    // reordering the whole inputs array can move its link onto a reference
+    // socket before ComfyUI has finished updating the graph endpoints.
+    const referenceInput = (input) => /^(参考图|参考音频|参考视频)\d+$/.test(input.name);
+    if (node.inputs.every(referenceInput)) {
+        const rank = (input) => /^参考图\d+$/.test(input.name) ? 0 : /^参考音频\d+$/.test(input.name) ? 1 : /^参考视频\d+$/.test(input.name) ? 2 : 3;
+        node.inputs.sort((a, b) => rank(a) - rank(b) || (rank(a) < 3 ? Number(a.link == null) - Number(b.link == null) : 0));
+        node.inputs.forEach((input, index) => {
+            if (input.link == null) return;
+            const link = node.graph?.getLink ? node.graph.getLink(input.link) : node.graph?.links?.[input.link];
+            if (link) link.target_slot = index;
+        });
+    } else {
+        compactReferenceLayout(node, "参考图");
+        compactReferenceLayout(node, "参考音频");
+        compactReferenceLayout(node, "参考视频");
+    }
     remapReferences(node, previous);
     attachPrompt(node);
     promptBindings.get(node.ziyuanPromptTextarea)?.refresh();

@@ -222,6 +222,21 @@ function checkLinks(node) {
         assert.equal(node.graph.links[input.link].origin_id, input.link + 100);
     });
 }
+test("dynamic reference inputs preserve a connected prompt slot", async () => {
+    const node = createNode("ZiyuanUnifiedVideoNode");
+    await connect(node, "参考图1", 1);
+    await connect(node, "参考图2", 2);
+    node.inputs.push({ name: "提示词", type: "STRING", link: 90 });
+    node.graph.links[90] = { id: 90, origin_id: 190, origin_slot: 0, target_slot: node.inputs.length - 1 };
+    node.onConnectionsChange();
+    await Promise.resolve();
+    await connect(node, "提示词", 90);
+    await connect(node, "参考图3", 3);
+    const prompt = node.inputs.find((input) => input.name === "提示词");
+    assert.equal(prompt.link, 90);
+    assert.equal(node.graph.links[90].target_slot, node.inputs.indexOf(prompt));
+    checkLinks(node);
+});
 
 test("mention candidates only contain wired media and identify their source", async () => {
     const node = createNode("ZiyuanUnifiedVideoNode");
