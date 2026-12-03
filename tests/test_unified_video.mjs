@@ -3,7 +3,12 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const source = readFileSync(new URL("../web/unified_video.js", import.meta.url), "utf8")
-    .replace('import { app } from "../../scripts/app.js";', "const app = { registerExtension(extension) { this.extension = extension; } };");
+    .replace('import { app } from "../../scripts/app.js";', "const app = { registerExtension(extension) { this.extension = extension; } };")
+    .replace('import { ComfyWidgets } from "../../scripts/widgets.js";', `const ComfyWidgets = {
+        STRING: (node, name, [, options]) => node.addWidget("text", name, options.default, undefined, options),
+        INT: (node, name, [, options]) => node.addWidget("number", name, options.default, undefined, options),
+        BOOLEAN: (node, name, [, options]) => node.addWidget("toggle", name, options.default, undefined, options),
+    };`);
 const { app, referenceItems, mentionQuery } = await import("data:text/javascript;base64," + Buffer.from(source + "\nexport { app, referenceItems, mentionQuery };").toString("base64"));
 const profiles = {
     omni: { ratios: ["自动", "16:9", "9:16", "1:1", "4:3"], resolutions: ["720p", "1080p"], duration: { min: 1, max: 60, default: 5 }, images: 14, audio_limit: 0, videos: 0, sound: false },
@@ -17,11 +22,17 @@ for (const name of ["ZiyuanImageFetchNode", "ZiyuanUnifiedVideoFetchNode"]) {
         test(`${name}: remove saved task socket and preserve API key ${keyAsInput ? "connection" : "widget"}`, async () => {
             class Node {
                 constructor() {
+                    this.type = name;
                     this.inputs = [];
                     this.widgets = [{ name: "API密钥", value: "saved-test-key" }];
                     this.size = [390, 210];
                     this.graph = { links: {} };
                 }
+            addWidget(type, name, value, callback, options) {
+                const widget = { type, name, value, callback, options };
+                this.widgets.push(widget);
+                return widget;
+            }
                 onNodeCreated() { this.created = true; return "created"; }
                 onConfigure() { this.configured = true; return "configured"; }
                 removeInput(index) {
@@ -64,6 +75,32 @@ for (const name of ["ZiyuanImageFetchNode", "ZiyuanUnifiedVideoFetchNode"]) {
             assert.equal(node.inputs.length, keyAsInput ? 1 : 0);
         });
     }
+}
+
+for (const name of ["ZiyuanImageFetchNode", "ZiyuanUnifiedVideoFetchNode"]) {
+    test(`${name}: restore every missing control on a loaded legacy node`, async () => {
+        const node = {
+            type: name,
+            size: [390, 110],
+            inputs: [],
+            widgets: [],
+            addWidget(type, widgetName, value, callback, options) {
+                const widget = { type, name: widgetName, value, callback, options };
+                this.widgets.push(widget);
+                return widget;
+            },
+            computeSize() { return [390, this.widgets.length * 30]; },
+            setSize(size) { this.size = size; },
+            setDirtyCanvas() { this.dirty = true; },
+        };
+
+        app.extension.loadedGraphNode(node);
+        await Promise.resolve();
+
+        assert.deepEqual(node.widgets.map((widget) => widget.name), ["API密钥", "最多等待秒数", "绕过代理"]);
+        assert.equal(node.widgets[1].value, 300);
+        assert.equal(node.dirty, true);
+    });
 }
 
 for (const oldLayout of ["frames-only", "frames-audio-fps"]) {
@@ -222,21 +259,6 @@ function checkLinks(node) {
         assert.equal(node.graph.links[input.link].origin_id, input.link + 100);
     });
 }
-test("dynamic reference inputs preserve a connected prompt slot", async () => {
-    const node = createNode("ZiyuanUnifiedVideoNode");
-    await connect(node, "参考图1", 1);
-    await connect(node, "参考图2", 2);
-    node.inputs.push({ name: "提示词", type: "STRING", link: 90 });
-    node.graph.links[90] = { id: 90, origin_id: 190, origin_slot: 0, target_slot: node.inputs.length - 1 };
-    node.onConnectionsChange();
-    await Promise.resolve();
-    await connect(node, "提示词", 90);
-    await connect(node, "参考图3", 3);
-    const prompt = node.inputs.find((input) => input.name === "提示词");
-    assert.equal(prompt.link, 90);
-    assert.equal(node.graph.links[90].target_slot, node.inputs.indexOf(prompt));
-    checkLinks(node);
-});
 
 test("mention candidates only contain wired media and identify their source", async () => {
     const node = createNode("ZiyuanUnifiedVideoNode");
@@ -251,7 +273,7 @@ test("mention candidates only contain wired media and identify their source", as
     assert.equal(referenceItems(node).filter((item) => !item.disabled).length, 1);
 });
 
-for (const type of ["ZiyuanImageNode", "ZiyuanImageSubmitNode", "ZiyuanUnifiedVideoNode", "ZiyuanUnifiedVideoSubmitNode"]) {
+for (const type of ["ZiyuanImageNode", "ZiyuanUnifiedVideoNode", "ZiyuanUnifiedVideoSubmitNode"]) {
     test(`${type}: mentions follow retained connections and flag deleted assets`, async () => {
         const node = createNode(type);
         await Promise.resolve();
@@ -328,7 +350,26 @@ for (const type of ["ZiyuanUnifiedVideoNode", "ZiyuanUnifiedVideoSubmitNode"]) {
     });
 }
 
-for (const type of ["ZiyuanImageNode", "ZiyuanImageSubmitNode", "ZiyuanUnifiedVideoNode", "ZiyuanUnifiedVideoSubmitNode"]) {
+test("image submit: fixed reference slots retain numbering and the prompt connection", async () => {
+    const node = createNode("ZiyuanImageSubmitNode");
+    await Promise.resolve();
+    for (let i = 1; i <= 3; i++) await connect(node, `参考图${i}`, i);
+    node.inputs.push({ name: "提示词", type: "STRING", link: 50 });
+    node.graph.links[50] = { id: 50, origin_id: 150, origin_slot: 0, target_slot: 14 };
+    widget(node, "提示词").value = "让@图3 拿着@图片2 ，@图1 在旁边";
+    await disconnect(node, "参考图2");
+    assert.equal(widget(node, "提示词").value, "让@图3 拿着@已断开(图片2) ，@图1 在旁边");
+    assert.equal(node.inputs[2].link, 3);
+    assert.equal(node.inputs.length, 15);
+    await connect(node, "参考图2", 4);
+    node.onConfigure();
+    await Promise.resolve();
+    assert.equal(node.inputs[14].link, 50);
+    assert.equal(node.inputs[2].link, 3);
+    checkLinks(node);
+});
+
+for (const type of ["ZiyuanImageNode", "ZiyuanUnifiedVideoNode", "ZiyuanUnifiedVideoSubmitNode"]) {
     test(`${type}: deleting a middle image compacts links and numbering`, async () => {
         const node = createNode(type);
         await Promise.resolve();

@@ -7,13 +7,13 @@ import re
 import uuid
 import wave
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import numpy as np
 import torch
 from PIL import Image, ImageOps
 
-from .api import IMAGE_MODELS, BANANA_MODELS, BANANA_RATIOS, VIDEO_MODEL, SEEDANCE_MINI_MODEL, QIAOMO_MODELS, ZiyuanClient, validate_size
+from .api import IMAGE_MODELS, BANANA_MODELS, BANANA_RATIOS, VIDEO_MODEL, SEEDANCE_MINI_MODEL, QIAOMO_MODELS, ZiyuanClient, task_field, validate_size
 from . import jobs
 
 
@@ -103,6 +103,17 @@ def check_cancel():
     comfy.model_management.throw_exception_if_processing_interrupted()
 
 
+def submitted_task_info(client, kind, payload, submission):
+    task_id = str(task_field(submission, "task_id", "taskId", "id") or "")
+    if not task_id:
+        return "", ""
+    if kind == "video":
+        path = "videos"
+    else:
+        path = "images/tasks"
+    return task_id, f"{client.base_url}/v1/{path}/{quote(task_id, safe='')}"
+
+
 class ZiyuanImageNode:
     VALIDATE_INPUTS = staticmethod(validate_api_inputs)
     CATEGORY = "ziyuanAI"
@@ -187,18 +198,20 @@ class ZiyuanImageNode:
                         client.deadline = deadline
                     request = {**payload, "n": per_request}
                     submission = client.submit_generation("image", request)
+                    upstream_task_id, query_url = submitted_task_info(client, "image", request, submission)
                     # Each accepted server task has its own worker/client: one failure
                     # must not discard other accepted results in this submission.
                     jobs.submit("image", lambda cancel, c=client, p=request, s=submission: self._finish_images(
-                        c, p, 1, per_request, [s], cancel), api_key)
+                        c, p, 1, per_request, [s], cancel), api_key,
+                        upstream_task_id=upstream_task_id, query_url=query_url)
                     submitted += 1
             except Exception as exc:
                 client.close()
                 if not submitted:
                     raise
-                raise RuntimeError(f"已提交{submitted}/{request_count}项，可用同一密钥获取已提交结果；"
+                raise RuntimeError(f"已提交{submitted}/{request_count}项，可在图片异步获取节点取回已提交结果；"
                                    f"后续提交失败，未自动重发：{exc}") from exc
-            return (f"图片请求已提交：{request_count}项；后台轮询与下载中，请使用同一密钥获取结果。",)
+            return (f"图片请求已提交：{request_count}项；后台轮询与下载中，可在图片异步获取节点取回结果。",)
         return self._finish_images(client, payload, request_count, per_request)
 
     @staticmethod
@@ -296,9 +309,11 @@ class ZiyuanVideoNode:
             except Exception:
                 client.close()
                 raise
+            upstream_task_id, query_url = submitted_task_info(client, "video", payload, submission)
             jobs.submit("video", lambda cancel: self._finish_video(
-                client, payload, output_path, submission, cancel), api_key)
-            return ("视频请求已提交；后台轮询与下载中，请使用同一密钥获取结果。",)
+                client, payload, output_path, submission, cancel), api_key,
+                upstream_task_id=upstream_task_id, query_url=query_url)
+            return ("视频请求已提交；后台轮询与下载中，可在视频异步获取节点取回结果。",)
         return self._finish_video(client, payload, output_path)
 
     @staticmethod
@@ -600,9 +615,54 @@ class ZiyuanImageSubmitNode(ZiyuanImageNode):
     FUNCTION = "submit"
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("任务信息",)
+    OUTPUT_NODE = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        # Match the reference node's image controls, plus the Ziyuan model selector.
+        return {
+            "required": {
+                "提示词": ("STRING", {"multiline": True, "default": ""}),
+                "模型预设": (list(IMAGE_MODELS), {
+                    "default": IMAGE_MODELS[0],
+                    "ziyuan_banana_models": list(BANANA_MODELS),
+                    "ziyuan_banana_ratios": list(BANANA_RATIOS),
+                }),
+                "自定义模型": ("STRING", {"multiline": False, "default": "",
+                                         "tooltip": "填写 IMAGE_MODELS 中的模型名称可覆盖模型预设；留空时使用模型预设。"}),
+                "API密钥": ("STRING", {"multiline": False, "default": "",
+                                       "tooltip": "可留空使用 ZIYUAN_API_KEY 环境变量；填入的密钥会随工作流保存。"}),
+                "图像尺寸": (["1K", "2K", "4K"], {"default": "2K"}),
+                "图像比例": (RATIOS, {"default": "自动",
+                                      "tooltip": "自动沿用第一张参考图比例；T香蕉取最接近的支持比例；无参考图时为 1:1。"}),
+                "质量": (["自动", "高", "中等", "低"], {"default": "自动"}),
+                "输出格式": (["自动", "png", "jpeg", "webp"], {"default": "自动"}),
+                "种子": ("INT", {"default": 0, "min": 0, "max": 2147483647, "control_after_generate": True,
+                                 "tooltip": "随请求发送给接口。固定种子可用于对照，复现效果取决于模型。"}),
+                "最大等待秒数": ("INT", {"default": 1200, "min": 30, "max": 7200}),
+                "API地址": ("STRING", {"default": "https://ziyuanai.cn"}),
+                "绕过代理": ("BOOLEAN", {"default": True}),
+            },
+            "optional": reference_inputs(),
+        }
 
     def submit(self, **kwargs):
-        return submit_job(ZiyuanImageNode(), kwargs)
+        inputs = dict(kwargs)
+        custom_model = str(inputs.get("自定义模型", "") or "").strip()
+        model = custom_model or inputs.get("模型预设", inputs.get("模型"))
+        inputs.update({
+            "提示词": inputs.get("提示词", inputs.get("prompt", "")),
+            "模型": model,
+            "比例": inputs.get("图像比例", inputs.get("比例", "自动")),
+            "分辨率": inputs.get("图像尺寸", inputs.get("分辨率", "2K")),
+            "质量": inputs.get("质量", "自动"),
+            "输出格式": inputs.get("输出格式", "自动"),
+            "生成数量": 1,
+            "最大等待秒数": inputs.get("最大等待秒数", 1200),
+            "API地址": inputs.get("API地址", "https://ziyuanai.cn"),
+            "绕过代理": inputs.get("绕过代理", True),
+        })
+        return submit_job(ZiyuanImageNode(), inputs)
 
 
 class ZiyuanUnifiedVideoSubmitNode(ZiyuanUnifiedVideoNode):
@@ -615,7 +675,6 @@ class ZiyuanUnifiedVideoSubmitNode(ZiyuanUnifiedVideoNode):
 
 
 class ZiyuanImageFetchNode:
-    VALIDATE_INPUTS = staticmethod(validate_api_inputs)
     CATEGORY = "ziyuanAI"
     FUNCTION = "fetch"
     RETURN_TYPES = ZiyuanImageNode.RETURN_TYPES
@@ -625,22 +684,28 @@ class ZiyuanImageFetchNode:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {
-            "API密钥": ("STRING", {"default": "",
-                                 "tooltip": "使用提交时的 API 密钥，收集同类型任务。成功与失败分别处理，未完成的留待下次获取。留空使用 ZIYUAN_API_KEY。"}),
-            "最多等待秒数": ("INT", {"default": 300, "min": 1, "max": 7200,
-                                    "tooltip": "本次获取的总等待时间；到时返回已完成结果，其他任务继续在后台等待。"}),
-        }}
+        return {
+            "required": {
+                "API密钥": ("STRING", {"default": "",
+                                       "tooltip": "填写提交任务时使用的同一密钥；留空使用 ZIYUAN_API_KEY。"}),
+                "最多等待秒数": ("INT", {"default": 300, "min": 1, "max": 7200,
+                                        "tooltip": "等待本批任务完成的总秒数；到时返回已完成结果，未完成项留到下次获取。"}),
+                "绕过代理": ("BOOLEAN", {"default": True}),
+            }
+        }
 
     @classmethod
     def IS_CHANGED(cls, **kwargs):
         return float("nan")
 
-    def fetch(self, API密钥, 最多等待秒数=300):
-        return self.collect("image", API密钥, 最多等待秒数)
+    def fetch(self, API密钥=None, 最多等待秒数=300, 绕过代理=True, **kwargs):
+        if type(最多等待秒数) is not int or 最多等待秒数 <= 0:
+            最多等待秒数 = 300
+        api_key = jobs.resolve_api_key(API密钥)
+        return self.collect("image", 最多等待秒数, api_key)
 
-    def collect(self, kind, api_key, max_wait):
-        results = jobs.fetch_batch(kind, check_cancel, api_key, max_wait)
+    def collect(self, kind, max_wait, api_key):
+        results = jobs.fetch_queue(kind, check_cancel, max_wait, api_key)
         outputs = tuple(list(values) for values in zip(*results))
         if results.report:
             print(f"[ziyuanAI] {results.report}")
@@ -653,8 +718,11 @@ class ZiyuanUnifiedVideoFetchNode(ZiyuanImageFetchNode):
     RETURN_NAMES = ZiyuanVideoNode.RETURN_NAMES
     OUTPUT_IS_LIST = (True, True, True)
 
-    def fetch(self, API密钥, 最多等待秒数=300):
-        return self.collect("video", API密钥, 最多等待秒数)
+    def fetch(self, API密钥=None, 最多等待秒数=300, 绕过代理=True, **kwargs):
+        if type(最多等待秒数) is not int or 最多等待秒数 <= 0:
+            最多等待秒数 = 300
+        api_key = jobs.resolve_api_key(API密钥)
+        return self.collect("video", 最多等待秒数, api_key)
 
 
 NODE_CLASS_MAPPINGS = {

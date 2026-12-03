@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import math
 import os
@@ -9,6 +10,7 @@ from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 
 import requests
+from PIL import Image
 from urllib3.util import Timeout
 
 
@@ -20,6 +22,12 @@ SEEDANCE_MINI_MODEL = "doubao-seedance-2.0-mini"
 QIAOMO_MODELS = ("doubao-seedance-2.0", SEEDANCE_MINI_MODEL, "doubao-seedance-2.5")
 DONE = {"succeeded", "success", "completed", "finished", "done"}
 FAILED = {"failed", "failure", "error", "cancelled", "canceled", "expired"}
+
+
+class GatewayHTTPError(RuntimeError):
+    def __init__(self, message, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def task_field(body, *names):
@@ -92,7 +100,17 @@ def reference_file(index, source):
         extension, mime = "png", "image/png"
     else:
         raise ValueError("参考图必须由 IMAGE 输入提供。")
-    return f"reference-{index}.{extension}", base64.b64decode(encoded, validate=True), mime
+    raw = base64.b64decode(encoded, validate=True)
+    # Match KR's image-edit upload behavior: accept large IMAGE inputs, but
+    # keep the transmitted reference's longest edge within 2048 pixels.
+    with Image.open(io.BytesIO(raw)) as image:
+        if max(image.size) > 2048:
+            image.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+            buffer = io.BytesIO()
+            image.convert("RGB").save(buffer, format="JPEG", quality=95, subsampling=0)
+            raw = buffer.getvalue()
+            extension, mime = "jpg", "image/jpeg"
+    return f"reference-{index}.{extension}", raw, mime
 
 
 class ZiyuanClient:
@@ -133,11 +151,23 @@ class ZiyuanClient:
     def _check_response(self, response):
         if not response.ok:
             detail = response.text[:800].replace(self.api_key, "[REDACTED]")
-            raise RuntimeError(f"HTTP {response.status_code}: {detail}")
+            raise GatewayHTTPError(f"HTTP {response.status_code}: {detail}", response.status_code)
 
     def _json(self, method, endpoint, payload=None, files=None):
         url = self.base_url + endpoint
-        request_body = {"data": payload, "files": files} if files else {"json": payload}
+        if files:
+            # Keep multipart fields as one ordered scalar entry each. The
+            # relay parses repeated form fields literally, so sending a
+            # mapping or a mutable caller payload can make a field such as
+            # prompt appear more than once.
+            fields = []
+            for name, value in (payload or {}).items():
+                if isinstance(value, (dict, list)):
+                    value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                fields.append((str(name), str(value)))
+            request_body = {"data": fields, "files": files}
+        else:
+            request_body = {"json": payload}
         try:
             remaining = self._remaining()
             # urllib3 also uses connect_timeout while writing the request body.
@@ -167,6 +197,9 @@ class ZiyuanClient:
         return self.finish_generation(kind, payload, submission)
 
     def submit_generation(self, kind, payload):
+        # Multipart conversion below must never modify the object retained by
+        # the asynchronous worker for later status polling.
+        payload = dict(payload)
         endpoint = "/v1/videos" if kind == "video" else (
             "/v1/images/edits" if payload.get("image") else "/v1/images/generations"
         )
@@ -222,12 +255,30 @@ class ZiyuanClient:
                 if not task_id:
                     raise RuntimeError("接口未返回可识别的媒体结果或任务 ID。")
                 # Short waits allow ComfyUI's Cancel button to interrupt polling.
-                for _ in range(max(1, int(self.poll_interval * 2))):
-                    time.sleep(min(0.5, self._remaining()))
-                path = "videos" if kind == "video" else ("images/tasks" if payload.get("model") in BANANA_MODELS else "images")
-                body = self._json("GET", f"/v1/{path}/{quote(str(task_id), safe='')}")
+                self._wait_poll_interval()
+                # Image task status uses the dedicated async task endpoint for
+                # all image models, matching the reference KR implementation.
+                path = "videos" if kind == "video" else "images/tasks"
+                endpoint = f"/v1/{path}/{quote(str(task_id), safe='')}"
+                body = self._video_status(endpoint) if kind == "video" else self._json("GET", endpoint)
         except (RuntimeError, TimeoutError) as exc:
             raise type(exc)(f"{exc}\n任务 ID：{task_id or '未返回'}") from exc
+
+    def _wait_poll_interval(self):
+        for _ in range(max(1, int(self.poll_interval * 2))):
+            time.sleep(min(0.5, self._remaining()))
+
+    def _video_status(self, endpoint):
+        # Retry only read-only status queries, never the billable submission.
+        for attempt in range(4):
+            try:
+                return self._json("GET", endpoint)
+            except (RuntimeError, TimeoutError) as exc:
+                transient = (isinstance(exc, GatewayHTTPError) and exc.status_code in (408, 429, 500, 502, 503, 504)
+                             or isinstance(exc.__cause__, (requests.ConnectionError, requests.Timeout)))
+                if not transient or attempt == 3:
+                    raise
+                self._wait_poll_interval()
 
     def _download(self, source):
         url = urljoin(self.base_url + "/", source)

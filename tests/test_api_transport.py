@@ -1,6 +1,7 @@
 """Exercise real request-body writes against a local slow receiver; no paid API."""
 import base64
 import importlib.util
+import io
 import json
 import ipaddress
 import socket
@@ -16,6 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import requests
+from PIL import Image
 from urllib3.connection import HTTPConnection
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -102,7 +104,10 @@ class TransportTests(unittest.TestCase):
         client = api.ZiyuanClient(self.base, "test-key", timeout)
         client.session.verify = str(self.cert_path)
         try:
-            source = "data:image/png;base64," + base64.b64encode(b"x" * (16 * 1024 * 1024)).decode()
+            image = io.BytesIO()
+            Image.new("RGB", (8, 6), "red").save(image, "PNG")
+            raw = image.getvalue() + b"x" * (16 * 1024 * 1024)
+            source = "data:image/png;base64," + base64.b64encode(raw).decode()
             return client.generate("image", {"model": model, "image": [source], "prompt": "test"})
         finally:
             client.close()

@@ -8,7 +8,8 @@ import { test } from "node:test";
 
 const edge = process.env.EDGE_PATH || "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
 const extension = readFileSync(new URL("../web/unified_video.js", import.meta.url), "utf8")
-    .replace('import { app } from "../../scripts/app.js";', "const app = window.app;");
+    .replace('import { app } from "../../scripts/app.js";', "const app = window.app;")
+    .replace('import { ComfyWidgets } from "../../scripts/widgets.js";', "const ComfyWidgets = {};");
 
 // Exercise the actual extension in Chromium, with both supported textarea mounting styles.
 const fixture = `<!doctype html><meta charset="utf-8"><title>Prompt picker test</title>

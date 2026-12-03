@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import torch
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -102,15 +102,17 @@ class PluginTests(unittest.TestCase):
                 pass
         with nodes.jobs._lock:
             nodes.jobs._jobs.clear()
-            nodes.jobs._fetch_batches.clear()
+            for queue in nodes.jobs._task_queues.values():
+                queue.clear()
+            nodes.jobs._fetching.clear()
 
     def fetch_image(self, key="test-key"):
-        outputs = nodes.ZiyuanImageFetchNode().fetch(key)
+        outputs = nodes.ZiyuanImageFetchNode().fetch(API密钥=key)
         self.assertTrue(all(len(values) == 1 for values in outputs))
         return tuple(values[0] for values in outputs)
 
     def fetch_video(self, key="test-key"):
-        outputs = nodes.ZiyuanUnifiedVideoFetchNode().fetch(key)
+        outputs = nodes.ZiyuanUnifiedVideoFetchNode().fetch(API密钥=key)
         self.assertTrue(all(len(values) == 1 for values in outputs))
         return tuple(values[0] for values in outputs)
 
@@ -200,7 +202,8 @@ class PluginTests(unittest.TestCase):
     def test_super_image_normal_async_and_reference_requests(self):
         model = "gpt-image-2-super"
         for cls in (nodes.ZiyuanImageNode, nodes.ZiyuanImageSubmitNode):
-            self.assertIn(model, cls.INPUT_TYPES()["required"]["模型"][0])
+            field = "模型预设" if cls is nodes.ZiyuanImageSubmitNode else "模型"
+            self.assertIn(model, cls.INPUT_TYPES()["required"][field][0])
         for asynchronous in (False, True):
             for reference in (False, True):
                 with self.subTest(asynchronous=asynchronous, reference=reference):
@@ -255,7 +258,21 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(body["files"], [("image[]", f"reference-{i}.png", "image/png", raw)
                                           for i, raw in enumerate((self.png, second_png), 1)])
         self.assertEqual([call[:2] for call in self.server.calls],
-                         [("POST", "/v1/images/edits"), ("GET", "/v1/images/super-1")])
+                         [("POST", "/v1/images/edits"), ("GET", "/v1/images/tasks/super-1")])
+
+    def test_large_image_edit_reference_is_resized_for_upload(self):
+        buffer = io.BytesIO()
+        Image.new("RGB", (3000, 1000), "blue").save(buffer, "JPEG", quality=95)
+        source = "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
+        self.respond({"id": "large-reference-task", "status": "queued"})
+        self.client.submit_generation("image", {
+            "model": "gpt-image-2-super", "prompt": "edit", "image": source,
+        })
+        body = self.server.calls[0][2]
+        field, filename, mime, raw = body["files"][0]
+        self.assertEqual((field, filename, mime), ("image", "reference-1.jpg", "image/jpeg"))
+        with Image.open(io.BytesIO(raw)) as uploaded:
+            self.assertEqual(uploaded.size, (2048, 683))
 
     def test_super_reference_failure_does_not_resubmit(self):
         self.respond({"error": {"message": "images[].image_url is required"}})
@@ -314,11 +331,12 @@ class PluginTests(unittest.TestCase):
                                         "参考图3": torch.ones((1, 6, 8, 3))})
                     with patch.object(nodes, "check_cancel"):
                         if asynchronous:
-                            nodes.ZiyuanImageSubmitNode().submit(**options)
+                            for _ in range(count):
+                                nodes.ZiyuanImageSubmitNode().submit(**options)
                             images, statuses = nodes.ZiyuanImageFetchNode().fetch("test-key")
-                            repeated, _ = nodes.ZiyuanImageFetchNode().fetch("test-key")
+                            with self.assertRaisesRegex(ValueError, "异步图片队列为空"):
+                                nodes.ZiyuanImageFetchNode().fetch("test-key")
                             tensor, status = torch.cat(images), "\n".join(statuses)
-                            self.assertTrue(torch.equal(torch.cat(repeated), tensor))
                         else:
                             tensor, status = nodes.ZiyuanImageNode().run(**options)
                     self.assertEqual(tuple(tensor.shape), (count, 6, 8, 3))
@@ -425,7 +443,6 @@ class PluginTests(unittest.TestCase):
                             if asynchronous:
                                 nodes.ZiyuanImageSubmitNode().submit(**options)
                                 tensor, status = self.fetch_image()
-                                nodes.ZiyuanImageFetchNode().fetch("test-key")
                             else:
                                 tensor, status = nodes.ZiyuanImageNode().run(**options)
                         self.assertEqual(tuple(tensor.shape), (1, 6, 8, 3))
@@ -498,7 +515,7 @@ class PluginTests(unittest.TestCase):
             sources, task = self.client.generate("image", {"prompt": "test"})
         self.assertEqual(task, "image/1")
         self.assertEqual(sources, [self.b64])
-        self.assertEqual(self.server.calls[-1][1], "/v1/images/image%2F1")
+        self.assertEqual(self.server.calls[-1][1], "/v1/images/tasks/image%2F1")
 
     def test_completed_video_downloads_content(self):
         self.respond({"id": "video-1", "status": "queued"}, {"status": "completed"})
@@ -518,6 +535,61 @@ class PluginTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "rejected.*\n任务 ID：bad"):
             self.client.generate("video", {})
         self.assertEqual(len(self.server.calls), 1)
+
+    def test_video_status_recovers_from_transient_errors_without_resubmission(self):
+        for code in (408, 429, 500, 502, 503, 504):
+            with self.subTest(code=code):
+                self.server.calls.clear()
+                self.server.responses.clear()
+                self.respond({"id": "video-retry", "status": "queued"})
+                self.server.responses.append((code, {}, b"temporary gateway error"))
+                self.respond({"status": "completed"})
+                with patch.object(api.time, "sleep"):
+                    sources, task = self.client.generate("video", {})
+                self.assertEqual(task, "video-retry")
+                self.assertEqual(sources, [self.base + "/v1/videos/video-retry/content"])
+                self.assertEqual([call[:2] for call in self.server.calls], [
+                    ("POST", "/v1/videos"), ("GET", "/v1/videos/video-retry"),
+                    ("GET", "/v1/videos/video-retry")])
+
+    def test_video_query_network_retry_is_bounded_and_keeps_task_id(self):
+        for error_type in (api.requests.ConnectionError, api.requests.Timeout):
+            with self.subTest(error_type=error_type):
+                with patch.object(self.client.session, "request", side_effect=error_type("temporary")) as request, \
+                        patch.object(api.time, "sleep"):
+                    with self.assertRaisesRegex((RuntimeError, TimeoutError), "任务 ID：video-network"):
+                        self.client.finish_generation("video", {}, {"id": "video-network", "status": "queued"})
+                self.assertEqual(request.call_count, 4)
+                self.assertTrue(all(call.args[0] == "GET" for call in request.call_args_list))
+
+    def test_video_retry_preserves_deadline_and_cancellation(self):
+        for cancelled in (False, True):
+            with self.subTest(cancelled=cancelled):
+                self.client.deadline = api.time.monotonic() + 30
+                self.server.calls.clear()
+                self.server.responses.append((503, {}, b"temporary"))
+                def after_error(*args):
+                    if self.server.calls:
+                        if cancelled:
+                            raise InterruptedError("cancel query retry")
+                        self.client.deadline = 0
+                with patch.object(api.time, "sleep", side_effect=after_error):
+                    with self.assertRaises(InterruptedError if cancelled else TimeoutError):
+                        self.client.finish_generation("video", {}, {"id": "video-stop", "status": "queued"})
+                self.assertEqual(len(self.server.calls), 1)
+
+    def test_video_submission_and_permanent_query_errors_are_not_retried(self):
+        for method, code in (("POST", 503), ("GET", 401), ("GET", 403), ("GET", 404)):
+            with self.subTest(method=method, code=code):
+                self.server.calls.clear()
+                self.server.responses.append((code, {}, b"failure test-key"))
+                with patch.object(api.time, "sleep"), self.assertRaises(RuntimeError) as result:
+                    if method == "POST":
+                        self.client.generate("video", {})
+                    else:
+                        self.client.finish_generation("video", {}, {"id": "video-error", "status": "queued"})
+                self.assertEqual(len(self.server.calls), 1)
+                self.assertNotIn("test-key", str(result.exception))
 
     def test_submit_failure_is_not_retried_and_redacts_key(self):
         self.server.responses.append((504, {}, b"upstream timeout test-key"))
@@ -575,7 +647,8 @@ class PluginTests(unittest.TestCase):
 
     def test_missing_key_is_rejected_before_upstream_execution(self):
         with patch.dict(os.environ, {"ZIYUAN_API_KEY": ""}):
-            for node in nodes.NODE_CLASS_MAPPINGS.values():
+            for node in (nodes.ZiyuanImageNode, nodes.ZiyuanImageSubmitNode,
+                         nodes.ZiyuanUnifiedVideoNode, nodes.ZiyuanUnifiedVideoSubmitNode):
                 with self.subTest(node=node.__name__):
                     error = node.VALIDATE_INPUTS(API密钥="  ")
                     self.assertIsInstance(error, str)
@@ -584,11 +657,19 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.server.calls, [])
 
     def test_key_preflight_supports_environment_and_connected_inputs(self):
-        for node in nodes.NODE_CLASS_MAPPINGS.values():
+        for node in (nodes.ZiyuanImageNode, nodes.ZiyuanImageSubmitNode,
+                     nodes.ZiyuanUnifiedVideoNode, nodes.ZiyuanUnifiedVideoSubmitNode):
             self.assertIs(node.VALIDATE_INPUTS(API密钥="test-key"), True)
             self.assertIs(node.VALIDATE_INPUTS(), True)
             with patch.dict(os.environ, {"ZIYUAN_API_KEY": "environment-key"}):
                 self.assertIs(node.VALIDATE_INPUTS(API密钥=""), True)
+
+    def test_async_fetch_nodes_require_key_batch_and_wait_controls(self):
+        for node in (nodes.ZiyuanImageFetchNode, nodes.ZiyuanUnifiedVideoFetchNode):
+            with self.subTest(node=node.__name__):
+                self.assertEqual(set(node.INPUT_TYPES()["required"]),
+                                 {"API密钥", "最多等待秒数", "绕过代理"})
+                self.assertFalse(hasattr(node, "VALIDATE_INPUTS"))
 
     def test_key_connected_to_wait_fails_without_leaking_or_submitting(self):
         for node in (nodes.ZiyuanImageSubmitNode, nodes.ZiyuanUnifiedVideoSubmitNode):
@@ -624,15 +705,57 @@ class PluginTests(unittest.TestCase):
             self.assertEqual(plugin.NODE_CLASS_MAPPINGS[name].CATEGORY, "ziyuanAI")
         for fetch_node in (nodes.ZiyuanImageFetchNode, nodes.ZiyuanUnifiedVideoFetchNode):
             required = fetch_node.INPUT_TYPES()["required"]
-            self.assertEqual(set(required), {"API密钥", "最多等待秒数"})
-            self.assertEqual(required["API密钥"][1]["default"], "")
-            signature = fetch_node.IS_CHANGED(API密钥="test-key")
+            self.assertEqual(set(required), {"API密钥", "最多等待秒数", "绕过代理"})
+            signature = fetch_node.IS_CHANGED()
             self.assertNotEqual(signature, signature)
         for path in (ROOT / "examples").glob("*.json"):
             with self.subTest(workflow=path.name):
                 workflow = json.loads(path.read_text(encoding="utf-8"))
                 for node in workflow["nodes"]:
                     self.assertIn(node["type"], expected)
+
+    def test_image_submit_inputs_match_reference_layout(self):
+        layout = nodes.ZiyuanImageSubmitNode.INPUT_TYPES()
+        self.assertEqual(list(layout["required"]), [
+            "提示词", "模型预设", "自定义模型", "API密钥", "图像尺寸", "图像比例", "质量", "输出格式",
+            "种子", "最大等待秒数", "API地址", "绕过代理",
+        ])
+        self.assertEqual(layout["required"]["图像尺寸"][0], ["1K", "2K", "4K"])
+        self.assertEqual(layout["required"]["图像比例"][0], nodes.RATIOS)
+        self.assertEqual(layout["required"]["质量"][0], ["自动", "高", "中等", "低"])
+        self.assertEqual(layout["required"]["输出格式"][0], ["自动", "png", "jpeg", "webp"])
+        self.assertNotIn("生成数量", layout["required"])
+        self.assertIn("最大等待秒数", layout["required"])
+        self.assertIn("API地址", layout["required"])
+        self.assertEqual(list(layout["optional"]), [f"参考图{i}" for i in range(1, 15)])
+        self.assertEqual(layout["required"]["模型预设"][0], list(api.IMAGE_MODELS))
+
+    def test_image_submit_accepts_reference_style_names(self):
+        self.respond({"data": [{"b64_json": self.b64}]})
+        options = {
+            "提示词": "test", "模型预设": api.IMAGE_MODELS[0], "自定义模型": "",
+            "API密钥": "test-key", "图像尺寸": "2K", "图像比例": "16:9", "种子": 0,
+            "绕过代理": True, "API地址": self.base, "参考图1": torch.zeros((1, 6, 8, 3)),
+        }
+        with patch.object(nodes, "check_cancel"):
+            nodes.ZiyuanImageSubmitNode().submit(**options)
+            self.fetch_image()
+        body = self.server.calls[0][2]
+        self.assertEqual(body["model"], api.IMAGE_MODELS[0])
+        self.assertEqual(body["n"], 1)
+        self.assertIn("image", body)
+
+    def test_async_image_ignores_old_count_and_submits_one_request(self):
+        for model in ("gpt-image-2", "gpt-image-2-super"):
+            with self.subTest(model=model):
+                self.server.calls = []
+                self.respond({"data": [{"b64_json": self.b64}]})
+                with patch.object(nodes, "check_cancel"):
+                    nodes.ZiyuanImageSubmitNode().submit(**(self.image_options() | {"模型": model, "生成数量": 7}))
+                    tensor, _ = self.fetch_image()
+                self.assertEqual(len(self.server.calls), 1)
+                self.assertEqual(self.server.calls[0][2]["n"], 1)
+                self.assertEqual(tuple(tensor.shape), (1, 6, 8, 3))
 
     def test_chinese_image_controls_build_payload(self):
         self.respond({"data": [{"b64_json": self.b64}]})
@@ -679,21 +802,19 @@ class PluginTests(unittest.TestCase):
             release.set()
         self.assertEqual(nodes.jobs.fetch(task, "image", lambda: None, "test-key"), ("result",))
 
-    def test_async_image_submit_fetch_and_repeat_do_not_resubmit(self):
+    def test_async_image_submit_fetch_consumes_batch_without_resubmitting(self):
         self.respond({"data": [{"b64_json": self.b64}]})
         info, = nodes.ZiyuanImageSubmitNode().submit(**self.image_options())
         self.assertIn("已提交", info)
         task = next(iter(nodes.jobs._jobs))
         with patch.object(nodes, "check_cancel"):
             tensor, status = self.fetch_image()
-            again, _ = self.fetch_image()
+            with self.assertRaisesRegex(ValueError, "异步图片队列为空"):
+                self.fetch_image()
         self.assertEqual(tuple(tensor.shape), (1, 6, 8, 3))
-        self.assertIs(again, tensor)
         self.assertEqual(len(self.server.calls), 1)
-        with self.assertRaisesRegex(ValueError, "任务类型不匹配"):
+        with self.assertRaisesRegex(ValueError, "找不到本地异步任务"):
             nodes.jobs.fetch(task, "video", lambda: None, "test-key")
-        with self.assertRaisesRegex(ValueError, "API密钥.*不一致"):
-            nodes.jobs.fetch(task, "image", lambda: None, "wrong-key")
 
     def test_async_posts_on_execution_thread_and_finishes_on_worker(self):
         caller = threading.get_ident()
@@ -727,7 +848,11 @@ class PluginTests(unittest.TestCase):
                         self.assertTrue(started.wait(2))
                         self.assertEqual(post_threads, [caller])
                         self.assertNotEqual(finish_threads, [caller])
-                        self.assertFalse(next(iter(nodes.jobs._jobs.values())).future.done())
+                        record = next(iter(nodes.jobs._jobs.values()))
+                        self.assertEqual(record.upstream_task_id, "queued")
+                        self.assertEqual(record.query_url, f"{self.base}/v1/{'images/tasks' if kind == 'image' else 'videos'}/queued")
+                        self.assertEqual(record.status, "RUNNING")
+                        self.assertFalse(record.future.done())
                         release.set()
                         self.assertEqual(nodes.jobs.fetch_batch(kind, lambda: None, "test-key"), [("result",)])
                 finally:
@@ -778,10 +903,32 @@ class PluginTests(unittest.TestCase):
             finally:
                 release.set()
 
-    def test_concurrent_fetch_is_rejected_only_for_same_key_and_kind(self):
-        nodes.jobs.submit("image", lambda cancel: ("same",), "test-key")
+    def test_cancelled_fetch_restores_already_collected_results_in_order(self):
+        for kind in ("image", "video"):
+            with self.subTest(kind=kind):
+                self.clear_jobs()
+                release = threading.Event()
+                first = nodes.jobs.submit(kind, lambda cancel: ("first",), "test-key")
+                nodes.jobs._jobs[first].future.result(timeout=2)
+                second = nodes.jobs.submit(kind, lambda cancel: (release.wait(5), ("second",))[1], "test-key")
+                def cancel_fetch():
+                    raise InterruptedError("cancel after first result")
+                try:
+                    with self.assertRaises(InterruptedError):
+                        nodes.jobs.fetch_batch(kind, cancel_fetch, "test-key")
+                    self.assertEqual(nodes.jobs._task_queues[kind], [first, second])
+                    self.assertFalse(nodes.jobs._jobs[first].retrieved)
+                    self.assertFalse(nodes.jobs._jobs[second].cancel.is_set())
+                    release.set()
+                    self.assertEqual(nodes.jobs.fetch_batch(kind, lambda: None, "test-key"), [("first",), ("second",)])
+                finally:
+                    release.set()
+
+    def test_concurrent_fetch_is_rejected_per_media_type_and_keeps_queue_order(self):
+        release = threading.Event()
+        nodes.jobs.submit("image", lambda cancel: (release.wait(5), ("same",))[1], "test-key")
+        nodes.jobs.submit("image", lambda cancel: ("other-key",), "other-key")
         nodes.jobs.submit("video", lambda cancel: ("video",), "test-key")
-        nodes.jobs.submit("image", lambda cancel: ("other",), "other-key")
         checked = False
         def check():
             nonlocal checked
@@ -789,10 +936,10 @@ class PluginTests(unittest.TestCase):
                 return
             checked = True
             with self.assertRaisesRegex(RuntimeError, "正在获取"):
-                nodes.jobs.fetch_batch("image", lambda: None, "test-key")
-            self.assertEqual(nodes.jobs.fetch_batch("video", lambda: None, "test-key"), [("video",)])
-            self.assertEqual(nodes.jobs.fetch_batch("image", lambda: None, "other-key"), [("other",)])
-        self.assertEqual(nodes.jobs.fetch_batch("image", check, "test-key"), [("same",)])
+                nodes.jobs.fetch_queue("image", lambda: None)
+            self.assertEqual(nodes.jobs.fetch_queue("video", lambda: None), [("video",)])
+            release.set()
+        self.assertEqual(nodes.jobs.fetch_queue("image", check), [("same",), ("other-key",)])
         self.assertTrue(checked)
 
     def test_all_failed_batch_is_consumed_and_key_is_redacted(self):
@@ -810,8 +957,9 @@ class PluginTests(unittest.TestCase):
         self.respond({"id": "accepted", "data": [{"b64_json": self.b64}]})
         self.server.responses.append((500, {}, b"rejected"))
         with patch.object(nodes, "check_cancel"):
-            with self.assertRaisesRegex(RuntimeError, "已提交1/3项"):
-                nodes.ZiyuanImageSubmitNode().submit(**(self.image_options() | {"生成数量": 3}))
+            with self.assertRaises(RuntimeError):
+                for _ in range(3):
+                    nodes.ZiyuanImageSubmitNode().submit(**self.image_options())
             tensor, status = self.fetch_image()
         self.assertEqual(tuple(tensor.shape), (1, 6, 8, 3))
         self.assertIn("accepted", status)
@@ -822,23 +970,25 @@ class PluginTests(unittest.TestCase):
                      {"id": "failed", "status": "failed", "message": "rejected"},
                      {"id": "last", "data": [{"b64_json": self.b64}]})
         with patch.object(nodes, "check_cancel"):
-            nodes.ZiyuanImageSubmitNode().submit(**(self.image_options() | {"生成数量": 3}))
-            images, statuses = nodes.ZiyuanImageFetchNode().fetch("test-key")
+            for _ in range(3):
+                nodes.ZiyuanImageSubmitNode().submit(**self.image_options())
+            images, statuses = nodes.ZiyuanImageFetchNode().fetch(API密钥="test-key")
         self.assertEqual(len(images), 2)
         self.assertIn("first", statuses[0])
         self.assertIn("last", statuses[1])
         self.assertTrue(all("成功2，失败1" in status for status in statuses))
         self.assertEqual(len(self.server.calls), 3)
 
-    def test_key_fetch_collects_all_tasks_of_same_key_and_kind(self):
+    def test_fetch_collects_all_matching_tasks_without_mixing_api_keys(self):
         key = "test-key-select-latest"
         nodes.jobs.submit("image", lambda cancel: ("old-image",), key)
         nodes.jobs.submit("image", lambda cancel: ("new-image",), key)
         nodes.jobs.submit("video", lambda cancel: ("video",), key)
         nodes.jobs.submit("image", lambda cancel: ("other-key",), "other-select-key")
         with patch.object(nodes, "check_cancel"):
-            self.assertEqual(nodes.ZiyuanImageFetchNode().fetch(key), (["old-image", "new-image"],))
-            self.assertEqual(nodes.ZiyuanUnifiedVideoFetchNode().fetch(key), (["video"],))
+            self.assertEqual(nodes.ZiyuanImageFetchNode().fetch(API密钥=key), (["old-image", "new-image"],))
+            self.assertEqual(nodes.ZiyuanUnifiedVideoFetchNode().fetch(API密钥=key), (["video"],))
+            self.assertEqual(nodes.ZiyuanImageFetchNode().fetch(API密钥="other-select-key"), (["other-key"],))
 
     def test_key_fetch_waits_for_entire_batch_instead_of_returning_partial_results(self):
         key = "test-key-pending-latest"
@@ -852,25 +1002,26 @@ class PluginTests(unittest.TestCase):
             release.set()
         try:
             with patch.object(nodes, "check_cancel", side_effect=on_wait) as check:
-                self.assertEqual(nodes.ZiyuanImageFetchNode().fetch(key), (["old-result", "latest-result"],))
+                self.assertEqual(nodes.ZiyuanImageFetchNode().fetch(API密钥=key), (["old-result", "latest-result"],))
                 check.assert_called()
         finally:
             release.set()
 
-    def test_key_fetch_does_not_fall_back_to_other_keys_or_types(self):
+    def test_fetch_queues_are_separated_by_media_type(self):
         key = "test-key-video-only"
         nodes.jobs.submit("video", lambda cancel: ("video",), key)
         with patch.object(nodes, "check_cancel"):
-            with self.assertRaisesRegex(ValueError, "找不到.*图片任务"):
-                nodes.ZiyuanImageFetchNode().fetch(key)
-            with self.assertRaisesRegex(ValueError, "找不到.*视频任务"):
-                nodes.ZiyuanUnifiedVideoFetchNode().fetch("unknown-fetch-key")
+            with self.assertRaisesRegex(ValueError, "异步图片队列为空"):
+                nodes.ZiyuanImageFetchNode().fetch(API密钥=key)
+            with self.assertRaisesRegex(ValueError, "异步视频队列为空"):
+                nodes.ZiyuanUnifiedVideoFetchNode().fetch(API密钥="unknown-fetch-key")
+            self.assertEqual(nodes.ZiyuanUnifiedVideoFetchNode().fetch(API密钥=key), (["video"],))
 
-    def test_key_fetch_uses_environment_key(self):
+    def test_fetch_uses_environment_key_when_input_is_empty(self):
         key = "test-key-env-fetch"
         nodes.jobs.submit("image", lambda cancel: ("environment-result",), key)
-        with patch.dict(os.environ, {"ZIYUAN_API_KEY": key}), patch.object(nodes, "check_cancel"):
-            self.assertEqual(nodes.ZiyuanImageFetchNode().fetch(""), (["environment-result"],))
+        with patch.object(nodes, "check_cancel"), patch.dict(os.environ, {"ZIYUAN_API_KEY": key}):
+            self.assertEqual(nodes.ZiyuanImageFetchNode().fetch(), (["environment-result"],))
 
     def test_three_and_ten_submissions_fetch_exact_image_and_video_batches(self):
         for kind, submit_type, run_type, fetch_type in (
@@ -893,14 +1044,14 @@ class PluginTests(unittest.TestCase):
                     with patch.object(run_type, "run", side_effect=generate) as run, patch.object(nodes, "check_cancel"):
                         for index in range(count):
                             submit_type().submit(**(options | {"提示词": str(index)}))
-                        outputs = fetch_type().fetch("test-key")
-                        repeated = fetch_type().fetch("test-key")
+                        outputs = fetch_type().fetch(API密钥="test-key")
+                        with self.assertRaisesRegex(ValueError, "异步图片队列为空" if kind == "image" else "异步视频队列为空"):
+                            fetch_type().fetch(API密钥="test-key")
                     self.assertEqual(fetch_type.OUTPUT_IS_LIST, (True,) * len(fetch_type.RETURN_TYPES))
                     self.assertEqual([len(values) for values in outputs], [count] * len(expected[0]))
                     for index, result in enumerate(expected):
                         for slot, value in enumerate(result):
                             self.assertIs(outputs[slot][index], value)
-                            self.assertIs(repeated[slot][index], value)
                     self.assertEqual(run.call_count, count)
         self.assertEqual(self.server.calls, [])
 
@@ -914,7 +1065,8 @@ class PluginTests(unittest.TestCase):
                 nodes.jobs.submit(kind, lambda cancel, i=index: (i + 3,), key)
             expected = [(index + 3,) for index in range(10)]
             self.assertEqual(nodes.jobs.fetch_batch(kind, lambda: None, key), expected)
-            self.assertEqual(nodes.jobs.fetch_batch(kind, lambda: None, key), expected)
+            with self.assertRaisesRegex(ValueError, "异步图片队列为空" if kind == "image" else "异步视频队列为空"):
+                nodes.jobs.fetch_batch(kind, lambda: None, key)
 
     def test_submissions_during_fetch_are_reserved_for_next_batch(self):
         for kind in ("image", "video"):
@@ -944,11 +1096,7 @@ class PluginTests(unittest.TestCase):
         self.assertIn("成功2，失败1", results.report)
         self.assertIn("第2项失败：rejected", results.report)
         for task in tasks:
-            try:
-                nodes.jobs._jobs[task].future.result(timeout=2)
-            except ValueError:
-                pass
-            self.assertTrue(nodes.jobs._jobs[task].retrieved)
+            self.assertNotIn(task, nodes.jobs._jobs)
         self.assertCountEqual(calls, [0, 1, 2])
         nodes.jobs.submit("image", lambda cancel: ("next-batch",), key)
         self.assertEqual(nodes.jobs.fetch_batch("image", lambda: None, key), [("next-batch",)])
@@ -961,7 +1109,7 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(nodes.jobs.fetch_batch("video", lambda: None, key), [(i,) for i in range(40)])
         nodes.jobs.submit("video", lambda cancel: ("next",), key)
         self.assertEqual(nodes.jobs.fetch_batch("video", lambda: None, key), [("next",)])
-        self.assertEqual(len(nodes.jobs._jobs), 1)
+        self.assertEqual(len(nodes.jobs._jobs), 0)
 
     def test_async_timeout_is_propagated_and_fetch_cancel_preserves_worker(self):
         def failed(cancel):
@@ -1019,10 +1167,12 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(request[2]["seed"], 0)
         self.assertEqual(len(request[2]["images"]), 2)
 
-        self.respond({"id": "native-video-async", "status": "completed"})
+        self.respond({"id": "native-video-async", "status": "queued"})
+        self.server.responses.append((503, {}, b"temporary query failure"))
+        self.respond({"status": "completed"})
         self.server.responses.append((200, {"Content-Type": "video/mp4"}, buffer.getvalue()))
         with tempfile.TemporaryDirectory() as directory:
-            with patch.object(folder_paths, "get_output_directory", return_value=directory), patch.object(nodes, "check_cancel"):
+            with patch.object(folder_paths, "get_output_directory", return_value=directory), patch.object(nodes, "check_cancel"), patch.object(api.time, "sleep"):
                 nodes.ZiyuanUnifiedVideoSubmitNode().submit(
                     提示词="test", 模型=api.VIDEO_MODEL, 比例="9:16", 分辨率="720p", 时长秒数=5, 轮询间隔秒=3,
                     种子=0, 最大等待秒数=30, API密钥="test-key", API地址=self.base, 绕过代理=True)
@@ -1030,11 +1180,16 @@ class PluginTests(unittest.TestCase):
             self.assertEqual(video.get_dimensions(), (64, 48))
             self.assertTrue(Path(path).is_file())
             self.assertIn("native-video-async", status)
-        self.assertEqual(self.server.calls[-2][2]["size"], "720x1280")
+        self.assertEqual(self.server.calls[-4][2]["size"], "720x1280")
+        self.assertEqual([call[0] for call in self.server.calls[-4:]], ["POST", "GET", "GET", "GET"])
 
+        relay_cases = []
         for model in api.QIAOMO_MODELS:
             for asynchronous in (False, True):
-                self.respond({"id": "unified-test", "status": "queued"}, {"status": "completed"})
+                self.respond({"id": "unified-test", "status": "queued"})
+                if asynchronous:
+                    self.server.responses.append((502, {}, b"temporary query failure"))
+                self.respond({"status": "completed"})
                 self.server.responses.append((200, {"Content-Type": "video/mp4"}, buffer.getvalue()))
                 options = self.video_options(model) | {"生成声音": False,
                     "参考图1": torch.zeros((2, 4, 4, 3)), "参考视频1": VideoFromFile(io.BytesIO(buffer.getvalue())),
@@ -1044,24 +1199,28 @@ class PluginTests(unittest.TestCase):
                         if asynchronous:
                             nodes.ZiyuanUnifiedVideoSubmitNode().submit(**options)
                             video, path, status = self.fetch_video()
-                            again, _, _ = self.fetch_video()
-                            self.assertIs(again, video)
+                            with self.assertRaisesRegex(ValueError, "队列为空"):
+                                self.fetch_video()
                         else:
                             video, path, status = nodes.ZiyuanUnifiedVideoNode().run(**options)
                     self.assertEqual(video.get_dimensions(), (64, 48))
                     self.assertTrue(Path(path).is_file())
                     self.assertIn(model, status)
-                self.assertEqual([call[1] for call in self.server.calls[-3:]],
-                    ["/v1/videos", "/v1/videos/unified-test", "/v1/videos/unified-test/content"])
-                body = self.server.calls[-3][2]
+                count = 4 if asynchronous else 3
+                self.assertEqual([call[1] for call in self.server.calls[-count:]],
+                    ["/v1/videos"] + ["/v1/videos/unified-test"] * (count - 2) + ["/v1/videos/unified-test/content"])
+                self.assertEqual([call[0] for call in self.server.calls[-count:]].count("POST"), 1)
+                body = self.server.calls[-count][2]
                 self.assertEqual(body["model"], model)
                 self.assertEqual(json.loads(body["metadata"]), {"resolution": "720p", "ratio": "16:9", "generate_audio": False, "seed": 0})
                 self.assertEqual([f[0] for f in body["files"]], ["input_reference", "input_reference", "input_video", "input_audio"])
                 with av.open(io.BytesIO(body["files"][-2][3])) as uploaded:
                     self.assertEqual(len(list(uploaded.decode(video=0))), 3)
-                self.check_relay_contract([{"model": model, "roles": ["reference_audio", "reference_image", "reference_image", "reference_video"],
+                relay_cases.append({"model": model, "roles": ["reference_audio", "reference_image", "reference_image", "reference_video"],
                     "body": {"kind": "multipart", "fields": {k: [v] for k, v in body.items() if k != "files"},
-                             "files": [{"field": f[0], "size": len(f[3])} for f in body["files"]]}}])
+                             "files": [{"field": f[0], "size": len(f[3])} for f in body["files"]]}})
+        if os.environ.get("QIAOMO_PLUGIN_PATH"):
+            self.check_relay_contract(relay_cases)
         for duration in (0, 15.01, float("nan")):
             with patch.object(VideoFromFile, "get_duration", return_value=duration), self.assertRaises(ValueError):
                 nodes.collect_videos({"参考视频1": VideoFromFile(io.BytesIO(buffer.getvalue()))})
@@ -1353,8 +1512,11 @@ for (const input of JSON.parse(fs.readFileSync(0, 'utf8'))) {
     def test_qiaomo_file_size_limits_before_network(self):
         for source in ("https://example.test/a.png", "data:image/png;base64,",
                        "data:image/png;base64," + base64.b64encode(b'x' * (10 * 1024 * 1024 + 1)).decode()):
-            with self.assertRaises(ValueError):
+            with self.assertRaises((ValueError, UnidentifiedImageError)):
                 self.client.generate("video", {"model": api.SEEDANCE_MINI_MODEL, "images": [source]})
+        for raw in (b'', b'x' * (10 * 1024 * 1024 + 1)):
+            with patch.object(api, "reference_file", return_value=("reference.png", raw, "image/png")), self.assertRaisesRegex(ValueError, "10 MiB"):
+                self.client.generate("video", {"model": api.SEEDANCE_MINI_MODEL, "images": ["reference"]})
         for raw in (b'', b'x' * (50 * 1024 * 1024 + 1)):
             with self.assertRaises(ValueError):
                 self.client.generate("video", {"model": api.SEEDANCE_MINI_MODEL, "_video_files": [raw]})
