@@ -717,7 +717,7 @@ class PluginTests(unittest.TestCase):
     def test_image_submit_inputs_match_reference_layout(self):
         layout = nodes.ZiyuanImageSubmitNode.INPUT_TYPES()
         self.assertEqual(list(layout["required"]), [
-            "提示词", "模型预设", "自定义模型", "API密钥", "图像尺寸", "图像比例", "质量", "输出格式",
+            "提示词", "模型预设", "API密钥", "图像尺寸", "图像比例", "质量", "输出格式",
             "种子", "最大等待秒数", "API地址", "绕过代理",
         ])
         self.assertEqual(layout["required"]["图像尺寸"][0], ["1K", "2K", "4K"])
@@ -733,7 +733,7 @@ class PluginTests(unittest.TestCase):
     def test_image_submit_accepts_reference_style_names(self):
         self.respond({"data": [{"b64_json": self.b64}]})
         options = {
-            "提示词": "test", "模型预设": api.IMAGE_MODELS[0], "自定义模型": "",
+            "提示词": "test", "模型预设": api.IMAGE_MODELS[0], "自定义模型": "removed-model",
             "API密钥": "test-key", "图像尺寸": "2K", "图像比例": "16:9", "种子": 0,
             "绕过代理": True, "API地址": self.base, "参考图1": torch.zeros((1, 6, 8, 3)),
         }

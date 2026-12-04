@@ -628,8 +628,6 @@ class ZiyuanImageSubmitNode(ZiyuanImageNode):
                     "ziyuan_banana_models": list(BANANA_MODELS),
                     "ziyuan_banana_ratios": list(BANANA_RATIOS),
                 }),
-                "自定义模型": ("STRING", {"multiline": False, "default": "",
-                                         "tooltip": "填写 IMAGE_MODELS 中的模型名称可覆盖模型预设；留空时使用模型预设。"}),
                 "API密钥": ("STRING", {"multiline": False, "default": "",
                                        "tooltip": "可留空使用 ZIYUAN_API_KEY 环境变量；填入的密钥会随工作流保存。"}),
                 "图像尺寸": (["1K", "2K", "4K"], {"default": "2K"}),
@@ -648,8 +646,8 @@ class ZiyuanImageSubmitNode(ZiyuanImageNode):
 
     def submit(self, **kwargs):
         inputs = dict(kwargs)
-        custom_model = str(inputs.get("自定义模型", "") or "").strip()
-        model = custom_model or inputs.get("模型预设", inputs.get("模型"))
+        inputs.pop("自定义模型", None)
+        model = inputs.get("模型预设", inputs.get("模型"))
         inputs.update({
             "提示词": inputs.get("提示词", inputs.get("prompt", "")),
             "模型": model,

@@ -16,8 +16,12 @@ function restoreImageSubmitWidgets(node, info, required) {
             for (const name of ["质量", "输出格式", "最大等待秒数", "API地址"]) {
                 if (!(name in restored)) restored[name] = required[name][1].default;
             }
+        } else if (values.length === 13 && ["1K", "2K", "4K"].includes(values[4])) {
+            const names = ["提示词", "模型预设", "自定义模型", "API密钥", "图像尺寸", "图像比例",
+                "质量", "输出格式", "种子", "control_after_generate", "最大等待秒数", "API地址", "绕过代理"];
+            restored = Object.fromEntries(names.map((name, index) => [name, values[index]]));
         } else if (values.length === 14) {
-            // Skip the removed count while preserving the following controls.
+            // Skip the removed custom model/count without shifting later controls.
             const names = ["提示词", "模型预设", "自定义模型", "API密钥", "图像尺寸", "图像比例",
                 "质量", "输出格式", "生成数量", "种子", "control_after_generate", "最大等待秒数", "API地址", "绕过代理"];
             restored = Object.fromEntries(names.map((name, index) => [name, values[index]]));
@@ -26,7 +30,6 @@ function restoreImageSubmitWidgets(node, info, required) {
             const names = ["提示词", "模型预设", "图像比例", "图像尺寸", "质量", "输出格式",
                 "生成数量", "种子", "control_after_generate", "最大等待秒数", "API密钥", "API地址", "绕过代理"];
             restored = Object.fromEntries(names.map((name, index) => [name, values[index]]));
-            restored["自定义模型"] = "";
         }
     }
     if (restored) {
@@ -270,13 +273,19 @@ function updateReferences(node, images, audio, videos = 0) {
     compactReferences(node, "参考视频", "VIDEO", videos);
     // Keep each family's connected slots in order, followed by its single spare.
     const rank = (input) => /^参考图\d+$/.test(input.name) ? 0 : /^参考音频\d+$/.test(input.name) ? 1 : /^参考视频\d+$/.test(input.name) ? 2 : 3;
-    node.inputs.sort((a, b) => rank(a) - rank(b) || (rank(a) < 3 ? Number(a.link == null) - Number(b.link == null) : 0));
-    // Slot movement must also update the graph links used by serialization/execution.
-    node.inputs.forEach((input, index) => {
-        if (input.link == null) return;
-        const link = node.graph?.getLink ? node.graph.getLink(input.link) : node.graph?.links?.[input.link];
-        if (link) link.target_slot = index;
+    // New frontends derive input.link from its index, so capture ownership first.
+    const links = new Map(node.inputs.map(input => [input, input.link]));
+    const ordered = [...node.inputs].sort((a, b) => rank(a) - rank(b) ||
+        (rank(a) < 3 ? Number(links.get(a) == null) - Number(links.get(b) == null) : 0));
+    const moves = ordered.flatMap((input, index) => {
+        const id = links.get(input);
+        const link = id == null ? null : node.graph?.getLink?.(id) ?? node.graph?.links?.[id];
+        return link && link.target_slot !== index ? [{ link, index }] : [];
     });
+    // Vacate moving endpoints first: the link store rejects occupied targets.
+    moves.forEach(({ link }, index) => { link.target_slot = node.inputs.length + index; });
+    node.inputs.splice(0, node.inputs.length, ...ordered);
+    moves.forEach(({ link, index }) => { link.target_slot = index; });
     remapReferences(node, previous);
     attachPrompt(node);
     promptBindings.get(node.ziyuanPromptTextarea)?.refresh();
@@ -360,7 +369,7 @@ app.registerExtension({
             return;
         }
         const imageNode = ["ZiyuanImageNode", "ZiyuanImageSubmitNode"].includes(nodeData.name);
-        const staticImageInputs = nodeData.name === "ZiyuanImageSubmitNode";
+        const imageSubmitNode = nodeData.name === "ZiyuanImageSubmitNode";
         if (!imageNode && !["ZiyuanUnifiedVideoNode", "ZiyuanUnifiedVideoSubmitNode"].includes(nodeData.name)) return;
         const imageModelName = nodeData.input.required["模型预设"] ? "模型预设" : "模型";
         const modelSpec = nodeData.input.required[imageNode ? imageModelName : "模型"];
@@ -392,12 +401,7 @@ app.registerExtension({
                     ratio.options.values = ["自动", ...bananaRatios, ...(banana ? [] : ["21:9"])];
                     if (!ratio.options.values.includes(ratio.value)) ratio.value = "自动";
                 }
-                // Keep every declared reference socket on the async submit node.
-                if (staticImageInputs) {
-                    remapReferences(node, node.ziyuanReferenceLinks ?? {});
-                } else {
-                    updateReferences(node, imageLimit, 0);
-                }
+                updateReferences(node, imageLimit, 0);
                 node.setSize([node.size[0], node.computeSize()[1]]);
                 node.setDirtyCanvas(true, true);
                 return;
@@ -468,7 +472,7 @@ app.registerExtension({
         const configured = nodeType.prototype.onConfigure;
         nodeType.prototype.onConfigure = function () {
             const result = configured?.apply(this, arguments);
-            if (staticImageInputs && nodeData.input.required["模型预设"]) {
+            if (imageSubmitNode && nodeData.input.required["模型预设"]) {
                 restoreImageSubmitWidgets(this, arguments[0], nodeData.input.required);
             }
             delete this.ziyuanReferenceLinks;

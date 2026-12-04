@@ -273,7 +273,7 @@ test("mention candidates only contain wired media and identify their source", as
     assert.equal(referenceItems(node).filter((item) => !item.disabled).length, 1);
 });
 
-for (const type of ["ZiyuanImageNode", "ZiyuanUnifiedVideoNode", "ZiyuanUnifiedVideoSubmitNode"]) {
+for (const type of ["ZiyuanImageNode", "ZiyuanImageSubmitNode", "ZiyuanUnifiedVideoNode", "ZiyuanUnifiedVideoSubmitNode"]) {
     test(`${type}: mentions follow retained connections and flag deleted assets`, async () => {
         const node = createNode(type);
         await Promise.resolve();
@@ -350,26 +350,31 @@ for (const type of ["ZiyuanUnifiedVideoNode", "ZiyuanUnifiedVideoSubmitNode"]) {
     });
 }
 
-test("image submit: fixed reference slots retain numbering and the prompt connection", async () => {
+test("image submit: growing reference slots preserve prompt and key connections", async () => {
     const node = createNode("ZiyuanImageSubmitNode");
     await Promise.resolve();
-    for (let i = 1; i <= 3; i++) await connect(node, `参考图${i}`, i);
-    node.inputs.push({ name: "提示词", type: "STRING", link: 50 });
-    node.graph.links[50] = { id: 50, origin_id: 150, origin_slot: 0, target_slot: 14 };
+    assert.deepEqual(names(node), ["参考图1"]);
+    for (let i = 1; i <= 2; i++) await connect(node, `参考图${i}`, i);
+    for (const [name, id] of [["提示词", 50], ["API密钥", 51]]) {
+        node.inputs.push({ name, type: "STRING", link: id, widget: { name } });
+        node.graph.links[id] = { id, origin_id: id + 100, origin_slot: 0, target_slot: node.inputs.length - 1 };
+    }
+    await connect(node, "参考图3", 3);
+    assert.deepEqual(names(node), ["参考图1", "参考图2", "参考图3", "参考图4", "提示词", "API密钥"]);
     widget(node, "提示词").value = "让@图3 拿着@图片2 ，@图1 在旁边";
     await disconnect(node, "参考图2");
-    assert.equal(widget(node, "提示词").value, "让@图3 拿着@已断开(图片2) ，@图1 在旁边");
-    assert.equal(node.inputs[2].link, 3);
-    assert.equal(node.inputs.length, 15);
-    await connect(node, "参考图2", 4);
+    assert.equal(widget(node, "提示词").value, "让@图2 拿着@已断开(图片2) ，@图1 在旁边");
+    assert.equal(node.inputs[1].link, 3);
+    await connect(node, "参考图3", 4);
     node.onConfigure();
     await Promise.resolve();
-    assert.equal(node.inputs[14].link, 50);
-    assert.equal(node.inputs[2].link, 3);
+    assert.equal(node.inputs.find(i => i.name === "提示词").link, 50);
+    assert.equal(node.inputs.find(i => i.name === "API密钥").link, 51);
+    assert.equal(node.inputs[1].link, 3);
     checkLinks(node);
 });
 
-for (const type of ["ZiyuanImageNode", "ZiyuanUnifiedVideoNode", "ZiyuanUnifiedVideoSubmitNode"]) {
+for (const type of ["ZiyuanImageNode", "ZiyuanImageSubmitNode", "ZiyuanUnifiedVideoNode", "ZiyuanUnifiedVideoSubmitNode"]) {
     test(`${type}: deleting a middle image compacts links and numbering`, async () => {
         const node = createNode(type);
         await Promise.resolve();
@@ -430,7 +435,7 @@ test("model changes retain and mark excess connections, then compact after disco
     checkLinks(node);
 });
 
-for (const [type, model, limit] of [["ZiyuanImageNode", "omni", 14], ["ZiyuanUnifiedVideoNode", "omni", 14],
+for (const [type, model, limit] of [["ZiyuanImageNode", "omni", 14], ["ZiyuanImageSubmitNode", "omni", 14], ["ZiyuanUnifiedVideoNode", "omni", 14],
     ["ZiyuanUnifiedVideoNode", "newer", 12], ["ZiyuanUnifiedVideoNode", "mini", 9]]) {
     test(`${type} ${model}: stop growing at ${limit} images`, async () => {
         const node = createNode(type);
@@ -442,6 +447,44 @@ for (const [type, model, limit] of [["ZiyuanImageNode", "omni", 14], ["ZiyuanUni
         assert.equal(images.length, limit);
         assert.equal(images.at(-1).link, null);
         assert.equal(images[0].link, 2);
+    });
+}
+
+for (const type of ["ZiyuanUnifiedVideoNode", "ZiyuanUnifiedVideoSubmitNode"]) {
+    test(`${type}: each media family grows and shrinks with prompt and key wired`, async () => {
+        const node = createNode(type);
+        await select(node, "mini");
+        assert.deepEqual(names(node), ["参考图1", "参考音频1", "参考视频1"]);
+        for (const [name, id] of [["提示词", 50], ["API密钥", 51]]) {
+            node.inputs.push({ name, type: "STRING", link: id, widget: { name } });
+            node.graph.links[id] = { id, origin_id: id + 100, origin_slot: 0, target_slot: node.inputs.length - 1 };
+        }
+        for (const [prefix, limit, offset] of [["参考图", 9, 0], ["参考音频", 3, 10], ["参考视频", 3, 20]]) {
+            for (let i = 1; i <= limit; i++) {
+                await connect(node, `${prefix}${i}`, offset + i);
+                const inputs = node.inputs.filter(input => input.name.startsWith(prefix));
+                assert.equal(inputs.length, Math.min(i + 1, limit));
+                assert.equal(inputs.filter(input => input.link == null).length, i < limit ? 1 : 0);
+            }
+        }
+        const saved = JSON.parse(JSON.stringify({ inputs: node.inputs, links: node.graph.links }));
+        const restored = createNode(type);
+        widget(restored, "模型").value = "mini";
+        restored.inputs = saved.inputs;
+        restored.graph.links = saved.links;
+        restored.onConfigure();
+        await Promise.resolve();
+        checkLinks(restored);
+        assert.deepEqual(restored.inputs, node.inputs);
+        for (const prefix of ["参考图", "参考音频", "参考视频"]) {
+            while (node.inputs.some(input => input.name.startsWith(prefix) && input.link != null)) {
+                await disconnect(node, `${prefix}1`);
+            }
+            assert.deepEqual(node.inputs.filter(input => input.name.startsWith(prefix)).map(input => input.name), [`${prefix}1`]);
+        }
+        assert.equal(node.inputs.find(input => input.name === "提示词").link, 50);
+        assert.equal(node.inputs.find(input => input.name === "API密钥").link, 51);
+        checkLinks(node);
     });
 }
 
