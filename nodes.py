@@ -133,7 +133,7 @@ class ZiyuanImageNode:
                 "质量": (["自动", "高", "中等", "低"], {"default": "自动"}),
                 "输出格式": (["自动", "png", "jpeg", "webp"], {"default": "自动"}),
                 "生成数量": ("INT", {"default": 1, "min": 1, "max": 10,
-                                    "tooltip": "gpt-image-2 按数量逐张提交并合并输出，每张单独计费；T香蕉每任务限1张。"}),
+                                    "tooltip": "gpt-image-2 按数量逐张提交并合并输出，每张单独计费；T香蕉每次提交一个任务。"}),
                 **common_inputs(1200),
             },
             "optional": reference_inputs(),
@@ -233,9 +233,12 @@ class ZiyuanImageNode:
                     if len(sources) < per_request:
                         raise RuntimeError(f"接口仅返回 {len(sources)}/{per_request} 张图片；任务 ID：{task_ids[-1]}；未自动补发。")
                     returned_count += len(sources)
-                    for source in sources[:per_request]:
+                    selected_sources = sources if model == "T香蕉3" else sources[:per_request]
+                    for source in selected_sources:
                         with Image.open(io.BytesIO(client.image_bytes(source))) as image:
-                            array = np.array(ImageOps.exif_transpose(image).convert("RGB"), dtype=np.float32) / 255.0
+                            image = ImageOps.exif_transpose(image)
+                            image = image.convert("RGBA" if model == "T香蕉3" else "RGB")
+                            array = np.array(image, dtype=np.float32) / 255.0
                         tensors.append(torch.from_numpy(array).unsqueeze(0))
                 except (RuntimeError, TimeoutError) as exc:
                     if request_count == 1:
@@ -244,7 +247,8 @@ class ZiyuanImageNode:
                                     f"已完成任务 ID：{', '.join(task_ids) or '无'}；未自动重发。") from exc
             if len({tuple(t.shape[1:]) for t in tensors}) != 1:
                 raise RuntimeError("返回图片尺寸不一致，不能组成 IMAGE 批次；请将生成数量设为 1。")
-            note = (f"；接口返回 {returned_count} 条图片结果，按请求数量输出前 {n} 张" if request_count == 1
+            note = (f"；接口返回 {returned_count} 条图片结果，已完整输出全部分层图片" if model == "T香蕉3" and returned_count > 1
+                    else f"；接口返回 {returned_count} 条图片结果，按请求数量输出前 {n} 张" if request_count == 1
                     else f"；接口共返回 {returned_count} 条图片结果，每次请求只输出首张") if returned_count > n else ""
             return torch.cat(tensors), f"生成完成；模型：{model}；图片：{len(tensors)}；任务 ID：{', '.join(task_ids)}{note}"
         finally:

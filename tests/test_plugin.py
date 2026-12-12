@@ -193,7 +193,8 @@ class PluginTests(unittest.TestCase):
                 with patch.object(nodes, "check_cancel"):
                     tensor, status = nodes.ZiyuanImageNode().generate("test", "test-key", self.base, 30, 0, model,
                                                                    "4:3" if model in api.BANANA_MODELS else "8x6", 1)
-                self.assertEqual(tuple(tensor.shape), (1, 6, 8, 3))
+                expected_channels = 4 if model == "T香蕉3" else 3
+                self.assertEqual(tuple(tensor.shape), (1, 6, 8, expected_channels))
                 self.assertAlmostEqual(tensor[0, 0, 0, 0].item(), 1)
                 self.assertIn(model, status)
                 self.assertEqual(self.server.calls[-1][1], "/v1/images/generations")
@@ -445,7 +446,8 @@ class PluginTests(unittest.TestCase):
                                 tensor, status = self.fetch_image()
                             else:
                                 tensor, status = nodes.ZiyuanImageNode().run(**options)
-                        self.assertEqual(tuple(tensor.shape), (1, 6, 8, 3))
+                        expected_channels = 4 if model == "T香蕉3" else 3
+                        self.assertEqual(tuple(tensor.shape), (1, 6, 8, expected_channels))
                         self.assertIn(model, status)
                         self.assertEqual([(call[0], call[1]) for call in self.server.calls], [
                             ("POST", "/v1/images/edits"), ("GET", "/v1/images/tasks/banana%2F1"),
@@ -458,6 +460,56 @@ class PluginTests(unittest.TestCase):
                         self.assertEqual(len(body["image"]), 3)
                         image = Image.open(io.BytesIO(base64.b64decode(body["image"][2].split(",", 1)[1])))
                         self.assertEqual(image.getpixel((0, 0)), (255, 255, 255))
+
+    def test_t_banana_3_outputs_all_layers_with_alpha_sync_and_async(self):
+        layers = []
+        for color, alpha in (((12, 34, 56), 255), ((78, 90, 123), 96), ((200, 150, 100), 0)):
+            buffer = io.BytesIO()
+            Image.new("RGBA", (8, 6), (*color, alpha)).save(buffer, "PNG")
+            layers.append(base64.b64encode(buffer.getvalue()).decode())
+
+        for asynchronous in (False, True):
+            with self.subTest(asynchronous=asynchronous):
+                self.clear_jobs()
+                if asynchronous:
+                    self.respond({"task_id": "banana3-layers", "status": "queued"},
+                                 {"status": "succeeded", "result": {"candidates": [{"content": {"parts": [
+                                     {"inlineData": {"mimeType": "image/png", "data": layer}}
+                                     for layer in layers
+                                 ]}}]}})
+                else:
+                    self.respond({"data": [{"b64_json": layer} for layer in layers]})
+                options = self.image_options() | {"模型": "T香蕉3", "模型预设": "T香蕉3"}
+                with patch.object(nodes, "check_cancel"), patch.object(api.time, "sleep"):
+                    if asynchronous:
+                        nodes.ZiyuanImageSubmitNode().submit(**options)
+                        tensor, status = self.fetch_image()
+                    else:
+                        tensor, status = nodes.ZiyuanImageNode().run(**options)
+                self.assertEqual(tuple(tensor.shape), (3, 6, 8, 4))
+                self.assertEqual(tensor[:, 0, 0, 3][::2].tolist(), [1.0, 0.0])
+                self.assertAlmostEqual(tensor[1, 0, 0, 3].item(), 96 / 255, places=6)
+                self.assertIn("已完整输出全部分层图片", status)
+
+    def test_other_banana_models_still_return_one_rgb_image_per_task(self):
+        for asynchronous in (False, True):
+            with self.subTest(asynchronous=asynchronous):
+                self.clear_jobs()
+                if asynchronous:
+                    self.respond({"task_id": "banana2-multiple", "status": "queued"},
+                                 {"status": "succeeded", "data": [
+                                     {"b64_json": self.b64}, {"b64_json": self.b64},
+                                 ]})
+                else:
+                    self.respond({"data": [{"b64_json": self.b64}, {"b64_json": self.b64}]})
+                options = self.image_options() | {"模型": "T香蕉2", "模型预设": "T香蕉2"}
+                with patch.object(nodes, "check_cancel"), patch.object(api.time, "sleep"):
+                    if asynchronous:
+                        nodes.ZiyuanImageSubmitNode().submit(**options)
+                        tensor, _ = self.fetch_image()
+                    else:
+                        tensor, _ = nodes.ZiyuanImageNode().run(**options)
+                self.assertEqual(tuple(tensor.shape), (1, 6, 8, 3))
 
     def test_banana_text_generation_auto_and_fixed_ratios(self):
         for model in api.BANANA_MODELS:
