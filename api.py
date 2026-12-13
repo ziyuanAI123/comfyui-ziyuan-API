@@ -14,7 +14,7 @@ from PIL import Image
 from urllib3.util import Timeout
 
 
-BANANA_MODELS = ("T香蕉2", "T香蕉2.1", "T香蕉pro")
+BANANA_MODELS = ("T香蕉2", "T香蕉2.1", "T香蕉3", "T香蕉pro")
 BANANA_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9")
 IMAGE_MODELS = ("gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2-super", *BANANA_MODELS)
 VIDEO_MODEL = "omni-flash-components"
